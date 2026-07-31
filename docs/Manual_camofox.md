@@ -34,6 +34,18 @@ However, using the "download file" command, it is possible to move the file from
 7. Due to the detection-evasion (anti-bot) techniques used by Camoufox, the browser may dynamically alter the resolution or viewport size, or simulate different devices during each session. As a result, screenshots taken in the background may be rendered with
  varying dimensions or appear incomplete.
 
+8. If it is not possible to start the server using the procedure described in point 1, use the following alternative method: 
+    - Clone the repository instead of running the server using npx: 
+        - git clone https://github.com/jo-inc/camofox-browser 
+        - cd camofox-browser 
+        - npm install 
+    - Once the installation is complete, start the server by executing: 
+        - npm start
+
+9. If the server does not finish correctly and processes are still running, it is possible to release them from the console. To do so, execute the following commands: 
+    - netstat -year | findstr :9377 (What returns the PID of the process associated with port 9377) 
+    - taskkill /PID {PID} /F( Replace <PID> with the process identifier obtained in the previous step)
+
 
 ## Description of the commands
 
@@ -141,7 +153,7 @@ Monitors and captures downloads natively in CamoFox's temporary folder in Excel,
 | --- | --- | --- |
 |Base URL|Camofox server URL. Default http//localhost9377|http://localhost:9377|
 |User ID||rb-test|
-|Tab ID|Tab ID of CamoFox where the download is triggered.|tab_1|
+|Tab ID||tabId|
 |Save path|Path to save the file. If not specified, it defaults to 'archivo_descargado' with the chosen format extension in the current directory.|C:\Users\Downloads\cartola.xlsx|
 |File Type|Format to download Excel, PDF,TXT or ZIP.||
 |Overwrite file if exists|||
@@ -169,4 +181,16 @@ Move the mouse over an element using its snapshot reference or a CSS selector.
 |Tab ID||tabId|
 |Element reference|Snapshot reference, for example e13. Use either reference or selector.|e13|
 |CSS selector|CSS selector. Used only if no reference is provided.|button.download|
+|Assign result to variable||result|
+
+### Scroll
+  
+Scroll the active page in Camofox according to the number of pixels indicated.
+|Parameters|Description|example|
+| --- | --- | --- |
+|Base URL|Camofox server URL. Default http//localhost9377|http://localhost:9377|
+|User ID|User ID used when creating the tab.|rb-test|
+|Tab ID||tabId|
+|Scroll direction|Scroll direction.|down/up|
+|Position|Select the position in pixels.|500|
 |Assign result to variable||result|

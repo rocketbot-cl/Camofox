@@ -38,6 +38,20 @@ Failed to establish a new connection: [WinError 10061], lo que indica que es nec
 7. Debido a las técnicas de evasión de detección (anti-bot) que utiliza Camoufox, el 
 navegador puede alterar dinámicamente la resolución, el tamaño del viewport (ventana gráfica) o simular diferentes dispositivos en cada sesión. Como consecuencia, las capturas de pantalla tomadas en segundo plano pueden renderizarse con dimensiones variables o mostrarse incompletas.
 
+8. En caso de no ser posible iniciar el servidor mediante el procedimiento descrito en el punto 1, utilizar el siguiente método alternativo:
+    - Clonar el repositorio en lugar de ejecutar el servidor mediante npx:
+        - git clone https://github.com/jo-inc/camofox-browser
+        - cd camofox-browser
+        - npm install
+    - Una vez finalizada la instalación, iniciar el servidor ejecutando:
+        - npm start
+
+9. Si el servidor no finaliza correctamente y quedan procesos en ejecución, es posible liberarlos desde la consola. Para ello, ejecutar los siguientes comandos:
+    - netstat -ano | findstr :9377 (El cual devolvera del PID del proceso asociado al puerto 9377)
+    - taskkill /PID {PID} /F( 
+Reemplazar <PID> por el  identificador de proceso obtenido en el paso anterior)
+
+
 ## Descripción de los comandos
 
 ### Iniciar Servidor
@@ -144,7 +158,7 @@ Monitorea y captura descargas de forma nativa en la carpeta temporal de CamoFox 
 | --- | --- | --- |
 |URL base|URL del servidor Camofox. Por defecto http//localhost9377|http://localhost:9377|
 |User ID||rb-test|
-|ID Pestana|ID de la pestaña de CamoFox desde donde se ejecuta la descarga.|tab_1|
+|ID Pestana||tabId|
 |Ruta de guardado|Ruta donde se guardará el archivo. Si no se especifica, por defecto se creará en el directorio actual con la extensión del formato elegido.|C:\Users\Downloads\cartola.xlsx|
 |Tipo de Archivo|Formato a descargar Excel, PDF, TXT o ZIP.||
 |Sobrescribir si existe|||
@@ -172,4 +186,16 @@ Mueve el mouse sobre un elemento usando su referencia del snapshot o un selector
 |ID de pestana||tabId|
 |Referencia del elemento|Referencia del snapshot, por ejemplo e13. Usar referencia o selector.|e13|
 |Selector CSS|Selector CSS. Se usa solo si no se informa referencia.|button.download|
+|Asignar resultado a variable||resultado|
+
+### Scroll
+  
+Desplaza la página activa en Camofox según la cantidad de píxeles indicada.
+|Parámetros|Descripción|ejemplo|
+| --- | --- | --- |
+|URL base|URL del servidor Camofox. Por defecto http//localhost9377|http://localhost:9377|
+|User ID|User ID utilizado al crear la pestana.|rb-test|
+|ID de pestana||tabId|
+|Dirección del scroll|Dirección del desplazamiento.|down/up|
+|Posicion|Seleccione la posicion en pixeles.|500|
 |Asignar resultado a variable||resultado|
