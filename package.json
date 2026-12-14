@@ -14,7 +14,7 @@
     "mac": false,
     "docker": false,
     "name": "Camofox",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "dependencies": {},
     "title": {
         "en": "Camofox",
