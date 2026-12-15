@@ -486,10 +486,12 @@ class CamofoxClient:
             
     def wait_for_download_and_save(self, tab_id, save_path=None, file_type="Excel", overwrite=True):
         import os
+        import re
         import time
         import glob
         import shutil
-        
+        from zipfile import BadZipFile, ZipFile
+
         if not tab_id:
             raise Exception("tab_id is required.")
 
@@ -499,7 +501,8 @@ class CamofoxClient:
         extension_by_type = {
             "EXCEL": "xlsx",
             "PDF": "pdf",
-            "TXT": "txt"
+            "TXT": "txt",
+            "ZIP": "zip",
         }
 
         file_type_normalized = str(file_type).strip().upper()
@@ -527,13 +530,61 @@ class CamofoxClient:
         # - MEJORADO: Manejo de archivos de tamano 0 y busqueda en multiples patrones
         # =========================================================================
         download_dir = os.environ.get("TEMP") or os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp")
-        
+
         patron_camofox = os.path.join(download_dir, "camofox-download-*")
         patron_ext = os.path.join(download_dir, "*.{}".format(expected_ext))
         patron_crdownload = os.path.join(download_dir, "*.crdownload")
         patron_tmp = os.path.join(download_dir, "*.tmp")
         # Busqueda amplia: cualquier archivo reciente en temp (con margen de error)
         patron_wildcard = os.path.join(download_dir, "*")
+        patron_playwright = os.path.join(download_dir, "playwright-artifacts-*", "*")
+
+        uuid_artifact_re = re.compile(
+            r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.(?:xlsx|pdf|txt|zip))?$",
+            re.IGNORECASE,
+        )
+
+        def is_valid_playwright_artifact(file_path, file_fmt):
+            try:
+                with open(file_path, "rb") as f:
+                    header = f.read(4096)
+            except OSError:
+                return False
+
+            if not header:
+                return False
+
+            if file_fmt == "EXCEL":
+                try:
+                    with ZipFile(file_path, "r") as workbook:
+                        if workbook.testzip() is not None:
+                            return False
+                        return {"[Content_Types].xml", "xl/workbook.xml"}.issubset(workbook.namelist())
+                except (OSError, BadZipFile, EOFError):
+                    return False
+
+            if file_fmt == "ZIP":
+                try:
+                    with ZipFile(file_path, "r") as archive:
+                        return archive.testzip() is None
+                except (OSError, BadZipFile, EOFError):
+                    return False
+
+            if file_fmt == "PDF":
+                return b"%PDF-" in header[:1024]
+
+            if file_fmt == "TXT":
+                if b"\x00" in header:
+                    return False
+                for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+                    try:
+                        header.decode(enc)
+                        return True
+                    except UnicodeDecodeError:
+                        continue
+                return False
+
+            return True
 
         found_file = None
         timeout = 90
@@ -542,31 +593,35 @@ class CamofoxClient:
         start_guard = start_time - 3
 
         seen_files = {}
-        preexisting = set(glob.glob(patron_camofox) + glob.glob(patron_ext) + 
-                         glob.glob(patron_crdownload) + glob.glob(patron_tmp))
+        preexisting = set(
+            glob.glob(patron_camofox)
+            + glob.glob(patron_ext)
+            + glob.glob(patron_crdownload)
+            + glob.glob(patron_tmp)
+        )
 
         consecutive_stable = {}
-        
+        playwright_files = {}
+
         while time.time() - start_time < timeout:
             tmp_files = glob.glob(patron_tmp)
             crdownload_files = glob.glob(patron_crdownload)
-            
+
             # Buscar primero la extension elegida por el usuario
             archivos_actuales = glob.glob(patron_camofox) + glob.glob(patron_ext)
-            
+
             # Si no hay archivos con extension esperada, busca en crdownload/tmp como fallback
             if not archivos_actuales:
-                archivos_actuales = (glob.glob(patron_crdownload) + glob.glob(patron_tmp))
-            
+                archivos_actuales = glob.glob(patron_crdownload) + glob.glob(patron_tmp)
+
             # Si aún no hay nada, busca patrones mas amplios: archivos recientes en Temp
             if not archivos_actuales:
-                # Busca CUALQUIER archivo modificado en los últimos 5 segundos
                 all_temp_files = [f for f in glob.glob(patron_wildcard) if os.path.isfile(f)]
                 archivos_actuales = [
-                    f for f in all_temp_files 
+                    f for f in all_temp_files
                     if (time.time() - os.path.getmtime(f)) < 5 and os.path.getsize(f) > 0
                 ]
-            
+
             candidatos = []
 
             for path in archivos_actuales:
@@ -579,51 +634,39 @@ class CamofoxClient:
                 except OSError:
                     continue
 
-                # CAMBIO IMPORTANTE: Permitir archivos pequenos pero no vacios
-                # Algunos navegadores crean archivos muy pequenos antes de llenarlos
                 if size <= 0:
                     continue
 
                 filename = os.path.basename(path)
-                is_camofox_pattern = filename.startswith('camofox-download-')
-                
+                is_camofox_pattern = filename.startswith("camofox-download-")
+
                 is_new = path not in preexisting
                 # No descartar archivos camofox-download-* aunque sean preexistentes
                 if not is_new and not is_camofox_pattern and mtime < start_guard:
                     continue
 
                 now = time.time()
-                
-                # Si es archivo reciente (modificado hace menos de 3s) y tiene tamaño, probablemente este listo
                 time_since_modified = now - mtime
-                
-                if size > 1024 and time_since_modified < 3:  # Reciente y con contenido
+
+                if size > 1024 and time_since_modified < 3:
                     prev = seen_files.get(path)
                     if prev and prev[0] == size and prev[1] == mtime and (now - prev[2]) >= 0.3:
-                        # Si no cambio en 0.3s, es estable
                         candidatos.append((mtime, path))
                     else:
                         seen_files[path] = (size, mtime, now)
-                elif is_camofox_pattern and size > 1024:  # camofox pattern - aceptar inmediatamente
-                    # Si ya está estable (observado 2+ veces sin cambios), aceptar
+                elif is_camofox_pattern and size > 1024:
                     prev = seen_files.get(path)
                     if prev:
                         if prev[0] == size and prev[1] == mtime and (now - prev[2]) >= 0.1:
-                            # Estable desde hace 0.1s → aceptar
                             candidatos.append((mtime, path))
                         else:
-                            # Cambió → registrar nueva observación
                             seen_files[path] = (size, mtime, now)
                     else:
-                        # Primera observación: registrar PERO si tiene tamaño decente, aceptar también
-                        # porque probablemente ya está descargado (especialmente si es preexistente)
                         seen_files[path] = (size, mtime, now)
                         if is_new or (not is_new and size > 40000):
-                            # Es nuevo O preexistente con tamaño grande → probablemente listo
                             candidatos.append((mtime, path))
                 else:
                     prev = seen_files.get(path)
-                    # Verificar estabilidad normal para otros archivos
                     if prev and prev[0] == size and prev[1] == mtime and (now - prev[2]) >= stable_seconds:
                         consecutive_stable[path] = consecutive_stable.get(path, 0) + 1
                         if consecutive_stable[path] >= 2:
@@ -637,38 +680,84 @@ class CamofoxClient:
             if candidatos:
                 found_file = sorted(candidatos, key=lambda x: x[0], reverse=True)[0][1]
                 break
-            
+
+            now = time.time()
+            matched_artifacts = []
+            pending_artifacts = False
+
+            for path in glob.glob(patron_playwright):
+                if not os.path.isfile(path):
+                    continue
+
+                filename = os.path.basename(path)
+                lower_name = filename.lower()
+
+                if not (uuid_artifact_re.match(filename) or lower_name.endswith(".{}".format(expected_ext))):
+                    continue
+
+                try:
+                    stat = os.stat(path)
+                    if stat.st_mtime < start_guard or stat.st_size <= 0:
+                        continue
+
+                    signature = (stat.st_size, stat.st_mtime_ns)
+                    previous = playwright_files.get(path)
+                    if previous is None or previous[0] != signature:
+                        playwright_files[path] = (signature, now)
+                        pending_artifacts = True
+                        continue
+                    if (now - previous[1]) < stable_seconds:
+                        pending_artifacts = True
+                        continue
+
+                    if is_valid_playwright_artifact(path, selected_type):
+                        matched_artifacts.append((stat.st_mtime_ns, path))
+                    else:
+                        pending_artifacts = True
+                except OSError:
+                    pending_artifacts = True
+                    continue
+
+            if matched_artifacts and not pending_artifacts:
+                matched_artifacts.sort(key=lambda item: item[0], reverse=True)
+                found_file = matched_artifacts[0][1]
+                break
+
             # Si hay archivos temporales, esperar mas
             if tmp_files or crdownload_files:
                 time.sleep(1.0)
                 continue
-                
+
             time.sleep(0.5)
 
-        # =========================================================================
+    
         # MOVIMIENTO SEGURO DEL ARCHIVO A TU RUTA
-        # =========================================================================
+
         if found_file and os.path.exists(found_file):
             try:
                 actual_file = found_file
-                
+
                 # Si el archivo no tiene extension, asignar la esperada
-                if not actual_file.endswith(('.xlsx', '.pdf', '.txt', '.crdownload', '.tmp')):
-                    temp_rename = actual_file + '.' + expected_ext
+                if not actual_file.endswith((".xlsx", ".pdf", ".txt", ".zip", ".crdownload", ".tmp")):
+                    temp_rename = actual_file + "." + expected_ext
+                    if os.path.exists(temp_rename):
+                        os.remove(temp_rename)
                     os.rename(actual_file, temp_rename)
                     actual_file = temp_rename
-                
+
                 # Si el archivo descargado tiene extension .crdownload o .tmp, renombrarlo
-                if actual_file.endswith('.crdownload') or actual_file.endswith('.tmp'):
-                    temp_file = actual_file.rsplit('.', 1)[0] + '.' + expected_ext
+                if actual_file.endswith(".crdownload") or actual_file.endswith(".tmp"):
+                    temp_file = actual_file.rsplit(".", 1)[0] + "." + expected_ext
+                    if os.path.exists(temp_file):
+                        os.remove(temp_file)
                     os.rename(actual_file, temp_file)
                     actual_file = temp_file
-                
+
                 if os.path.exists(save_path) and overwrite:
                     os.remove(save_path)
-                
+
                 shutil.move(actual_file, save_path)
-                
+
                 return {
                     "ok": True,
                     "tabId": tab_id,
@@ -700,7 +789,7 @@ class CamofoxClient:
                     })
                 except:
                     pass
-        
+
         return {
             "ok": False,
             "tabId": tab_id,
@@ -712,7 +801,8 @@ class CamofoxClient:
             "expected_ext": expected_ext,
             "timeout_seconds": timeout,
             "elapsed_seconds": round(time.time() - start_time, 2)
-        }
+        }    
+        
     def screenshot(self, tab_id, save_path=None):
         def _save_bytes(target_path, content):
             target_path = os.path.abspath(str(target_path).strip())
