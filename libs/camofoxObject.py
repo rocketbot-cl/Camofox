@@ -497,23 +497,50 @@ class CamofoxClient:
 
         tab_id = str(tab_id).strip()
 
-        # 1. Mapeo y normalización estricta
+        # 1. Mapeo y normalizacion estricta del tipo
         extension_by_type = {
             "EXCEL": "xlsx",
             "PDF": "pdf",
             "TXT": "txt",
             "ZIP": "zip",
+            "DOCX": "docx",
         }
 
-        file_type_normalized = str(file_type).strip().upper()
-        selected_type = file_type_normalized if file_type_normalized in extension_by_type else "EXCEL"
+        file_type_normalized = str(file_type).strip().strip("\"'").upper()
+        if file_type_normalized not in extension_by_type:
+            raise Exception(
+                "file_type no valido: '{}'. Opciones: {}".format(
+                    file_type, ", ".join(extension_by_type.keys())
+                )
+            )
+        selected_type = file_type_normalized
         expected_ext = extension_by_type[selected_type]
 
-        # 2. Configuración de rutas de destino
-        if not save_path:
-            save_path = os.path.join(os.getcwd(), "cartola_movimientos.{}".format(expected_ext))
+        # overwrite puede llegar como texto desde Rocketbot ("False" seria truthy)
+        if isinstance(overwrite, str):
+            overwrite = overwrite.strip().strip("\"'").lower() in ("true", "1", "si", "sí", "yes")
+        else:
+            overwrite = bool(overwrite)
 
-        save_path = os.path.abspath(str(save_path).strip())
+        # 2. Configuracion de rutas de destino
+        # Un solo strip elimina espacios y comillas simples/dobles, en cualquier combinacion
+        raw_path = str(save_path or "").strip(" \t\r\n\"'")
+        if not raw_path:
+            raw_path = os.path.join(os.getcwd(), "cartola_movimientos")
+
+        raw_path = os.path.expandvars(os.path.expanduser(raw_path))
+        save_path = os.path.abspath(raw_path)
+
+        # Si la ruta es una carpeta existente, se guarda dentro con nombre por defecto
+        if os.path.isdir(save_path):
+            save_path = os.path.join(save_path, "cartola_movimientos")
+
+        # Forzar la extension que corresponde al tipo elegido
+        known_exts = (".xlsx", ".xls", ".docx", ".doc", ".pdf", ".txt", ".zip", ".csv")
+        root, ext = os.path.splitext(save_path)
+        if ext.lower() != "." + expected_ext:
+            base = root if ext.lower() in known_exts else save_path
+            save_path = base + "." + expected_ext
 
         target_dir = os.path.dirname(save_path)
         if target_dir and not os.path.exists(target_dir):
@@ -527,7 +554,7 @@ class CamofoxClient:
         # - Considera archivos temporales (.crdownload/.tmp)
         # - Prioriza archivos nuevos o modificados desde el inicio
         # - Espera estabilidad breve para evitar mover archivos a medio escribir
-        # - MEJORADO: Manejo de archivos de tamano 0 y busqueda en multiples patrones
+        # - Valida el CONTENIDO del archivo segun el tipo pedido
         # =========================================================================
         download_dir = os.environ.get("TEMP") or os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp")
 
@@ -535,16 +562,15 @@ class CamofoxClient:
         patron_ext = os.path.join(download_dir, "*.{}".format(expected_ext))
         patron_crdownload = os.path.join(download_dir, "*.crdownload")
         patron_tmp = os.path.join(download_dir, "*.tmp")
-        # Busqueda amplia: cualquier archivo reciente en temp (con margen de error)
         patron_wildcard = os.path.join(download_dir, "*")
         patron_playwright = os.path.join(download_dir, "playwright-artifacts-*", "*")
 
         uuid_artifact_re = re.compile(
-            r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.(?:xlsx|pdf|txt|zip))?$",
+            r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.(?:xlsx|docx|pdf|txt|zip))?$",
             re.IGNORECASE,
         )
 
-        def is_valid_playwright_artifact(file_path, file_fmt):
+        def is_valid_file_for_type(file_path, file_fmt):
             try:
                 with open(file_path, "rb") as f:
                     header = f.read(4096)
@@ -559,14 +585,21 @@ class CamofoxClient:
                     with ZipFile(file_path, "r") as workbook:
                         if workbook.testzip() is not None:
                             return False
-                        return {"[Content_Types].xml", "xl/workbook.xml"}.issubset(workbook.namelist())
+                        names = set(workbook.namelist())
+                        if "word/document.xml" in names and "xl/workbook.xml" not in names:
+                            return False
+                        return {"[Content_Types].xml", "xl/workbook.xml"}.issubset(names)
                 except (OSError, BadZipFile, EOFError):
                     return False
 
             if file_fmt == "ZIP":
                 try:
                     with ZipFile(file_path, "r") as archive:
-                        return archive.testzip() is None
+                        if archive.testzip() is not None:
+                            return False
+                        names = set(archive.namelist())
+                        # Un xlsx/docx tambien es un zip valido, pero no es un ZIP "real"
+                        return not ({"xl/workbook.xml", "word/document.xml"} & names)
                 except (OSError, BadZipFile, EOFError):
                     return False
 
@@ -576,13 +609,29 @@ class CamofoxClient:
             if file_fmt == "TXT":
                 if b"\x00" in header:
                     return False
-                for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+                # Firmas de formatos binarios conocidos (zip/office, pdf, office antiguo)
+                if header.startswith((b"PK\x03\x04", b"%PDF-", b"\xd0\xcf\x11\xe0")):
+                    return False
+                # Sin latin-1: decodifica cualquier cosa y haria pasar binarios como texto
+                for enc in ("utf-8-sig", "utf-8", "cp1252"):
                     try:
                         header.decode(enc)
                         return True
                     except UnicodeDecodeError:
                         continue
                 return False
+
+            if file_fmt == "DOCX":
+                try:
+                    with ZipFile(file_path, "r") as doc:
+                        if doc.testzip() is not None:
+                            return False
+                        names = set(doc.namelist())
+                        if "xl/workbook.xml" in names and "word/document.xml" not in names:
+                            return False
+                        return {"[Content_Types].xml", "word/document.xml"}.issubset(names)
+                except (OSError, BadZipFile, EOFError):
+                    return False
 
             return True
 
@@ -593,6 +642,7 @@ class CamofoxClient:
         start_guard = start_time - 3
 
         seen_files = {}
+        rejected = {}  # archivos descargados pero de otro tipo: ruta -> motivo
         preexisting = set(
             glob.glob(patron_camofox)
             + glob.glob(patron_ext)
@@ -614,7 +664,7 @@ class CamofoxClient:
             if not archivos_actuales:
                 archivos_actuales = glob.glob(patron_crdownload) + glob.glob(patron_tmp)
 
-            # Si aún no hay nada, busca patrones mas amplios: archivos recientes en Temp
+            # Si aun no hay nada, busca patrones mas amplios: archivos recientes en Temp
             if not archivos_actuales:
                 all_temp_files = [f for f in glob.glob(patron_wildcard) if os.path.isfile(f)]
                 archivos_actuales = [
@@ -678,8 +728,14 @@ class CamofoxClient:
                         seen_files[path] = (size, mtime, now)
 
             if candidatos:
-                found_file = sorted(candidatos, key=lambda x: x[0], reverse=True)[0][1]
-                break
+                candidatos_ordenados = sorted(candidatos, key=lambda x: x[0], reverse=True)
+                for _, cand_path in candidatos_ordenados:
+                    if is_valid_file_for_type(cand_path, selected_type):
+                        found_file = cand_path
+                        break
+                    rejected[cand_path] = "el contenido no es un archivo {}".format(selected_type)
+                if found_file:
+                    break
 
             now = time.time()
             matched_artifacts = []
@@ -710,10 +766,12 @@ class CamofoxClient:
                         pending_artifacts = True
                         continue
 
-                    if is_valid_playwright_artifact(path, selected_type):
+                    # El archivo ya es estable: si no es del tipo pedido se descarta
+                    # y NO bloquea a un archivo valido que aparezca despues.
+                    if is_valid_file_for_type(path, selected_type):
                         matched_artifacts.append((stat.st_mtime_ns, path))
                     else:
-                        pending_artifacts = True
+                        rejected[path] = "el contenido no es un archivo {}".format(selected_type)
                 except OSError:
                     pending_artifacts = True
                     continue
@@ -730,15 +788,13 @@ class CamofoxClient:
 
             time.sleep(0.5)
 
-    
-        # MOVIMIENTO SEGURO DEL ARCHIVO A TU RUTA
-
+        # MOVIMIENTO SEGURO DEL ARCHIVO A LA RUTA DESTINO
         if found_file and os.path.exists(found_file):
             try:
                 actual_file = found_file
 
                 # Si el archivo no tiene extension, asignar la esperada
-                if not actual_file.endswith((".xlsx", ".pdf", ".txt", ".zip", ".crdownload", ".tmp")):
+                if not actual_file.endswith((".xlsx", ".docx", ".pdf", ".txt", ".zip", ".crdownload", ".tmp")):
                     temp_rename = actual_file + "." + expected_ext
                     if os.path.exists(temp_rename):
                         os.remove(temp_rename)
@@ -753,10 +809,13 @@ class CamofoxClient:
                     os.rename(actual_file, temp_file)
                     actual_file = temp_file
 
-                if os.path.exists(save_path) and overwrite:
-                    os.remove(save_path)
-
-                shutil.move(actual_file, save_path)
+                # Mover primero a un temporal junto al destino y luego reemplazar:
+                # si el move falla, no se pierde el archivo anterior.
+                staging_path = save_path + ".partial"
+                if os.path.exists(staging_path):
+                    os.remove(staging_path)
+                shutil.move(actual_file, staging_path)
+                os.replace(staging_path, save_path)
 
                 return {
                     "ok": True,
@@ -769,7 +828,7 @@ class CamofoxClient:
             except Exception as move_error:
                 return {
                     "ok": False,
-                    "error": f"Archivo detectado en Temp, pero falló al moverlo: {str(move_error)}"
+                    "error": "Archivo detectado en Temp, pero falló al moverlo: {}".format(str(move_error))
                 }
 
         # DEBUG: Listar archivos en temp para investigar
@@ -787,21 +846,34 @@ class CamofoxClient:
                         "age_seconds": round(age, 2),
                         "in_preexisting": f in preexisting
                     })
-                except:
+                except Exception:
                     pass
+
+        rejected_info = [
+            {"name": os.path.basename(p), "reason": r} for p, r in rejected.items()
+        ]
+
+        if rejected_info:
+            error_msg = (
+                "Se descargaron archivos pero ninguno es de tipo {}. "
+                "Revisa 'rejected_files'.".format(selected_type)
+            )
+        else:
+            error_msg = "Timeout: No se encontro ningun archivo descargado estable dentro del tiempo de espera."
 
         return {
             "ok": False,
             "tabId": tab_id,
             "fileType": selected_type,
-            "error": "Timeout: No se encontro ningun archivo descargado estable dentro del tiempo de espera.",
+            "error": error_msg,
             "downloadDir": download_dir,
             "downloadStatus": 404,
+            "rejected_files": rejected_info,
             "debug_files_in_temp": files_info,
             "expected_ext": expected_ext,
             "timeout_seconds": timeout,
             "elapsed_seconds": round(time.time() - start_time, 2)
-        }    
+        }
         
     def screenshot(self, tab_id, save_path=None):
         def _save_bytes(target_path, content):
